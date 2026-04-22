@@ -13,7 +13,7 @@ RUN wget -q https://github.com/qdrant/qdrant/releases/download/v1.16.2/qdrant-x8
     && rm qdrant-x86_64-unknown-linux-musl.tar.gz
 
 # ── Install Ollama ────────────────────────────────────────────
-RUN curl -fsSL https://ollama.com/install.sh | sh
+RUN curl -fsSL https://ollama.com/install.sh | OLLAMA_NO_SYSTEMD=1 sh
 
 # ── Python deps ───────────────────────────────────────────────
 WORKDIR /app
