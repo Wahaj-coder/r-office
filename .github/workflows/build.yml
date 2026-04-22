@@ -26,6 +26,6 @@ jobs:
         with:
           context: .
           push: true
-          tags: wahaj/rag-server:latest
-          cache-from: type=registry,ref=wahaj/rag-server:cache
-          cache-to: type=registry,ref=wahaj/rag-server:cache,mode=max
+          tags: wahajbatsmanapp/rag-server:latest
+          cache-from: type=registry,ref=wahajbatsmanapp/rag-server:cache
+          cache-to: type=registry,ref=wahajbatsmanapp/rag-server:cache,mode=max
