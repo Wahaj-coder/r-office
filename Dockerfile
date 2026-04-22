@@ -2,7 +2,7 @@ FROM python:3.11.4-slim
 
 # ── System deps ──────────────────────────────────────────────
 RUN apt-get update && apt-get install -y \
-    curl git wget ca-certificates \
+    curl git wget ca-certificates zstd\
     && rm -rf /var/lib/apt/lists/*
 
 # ── Install Qdrant binary ─────────────────────────────────────
