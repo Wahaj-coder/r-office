@@ -1,18 +1,13 @@
 """
 ingestor.py
 -----------
-Orchestrates the full ingest pipeline:
+Full ingest pipeline with LLM descriptions:
   1. Clone or pull repo via git
-  2. Call chunker.py to get chunk dicts
-  3. Call embedder.py to get vectors (auto-batched)
-  4. Call qdrant_store.py to delete old + upsert new chunks
-
-Called by:
-  - cli.py          (first-time full ingest, CLI)
-  - webhook_server.py (incremental, on push)
-
-Usage (direct test):
-    python ingestor.py --repo https://github.com/org/repo --branch main
+  2. Chunk repo
+  3. Generate parallel LLM descriptions (qwen2.5:0.5b)
+  4. Fuse description + code into embed_text
+  5. Embed via Ollama
+  6. Upsert to Qdrant
 """
 
 import os
@@ -24,6 +19,9 @@ from dotenv import load_dotenv
 from chunker import chunk_repo
 from embedder import embed_chunks
 from qdrant_store import delete_chunks_for_files, upsert_chunks
+from describer import describe_chunks, enrich_embed_text, patch_embedder
+
+patch_embedder()  # patches embed_chunks to use embed_text when present
 
 load_dotenv()
 
@@ -35,29 +33,44 @@ LOCAL_REPOS_DIR = os.getenv("LOCAL_REPOS_DIR", "./repos")
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _repo_name(repo_url: str) -> str:
-    """Convert repo URL to a safe folder name."""
-    name = repo_url.rstrip("/").split("/")[-1].replace(".git", "")
+    clean = re.sub(r"https://[^@]+@", "https://", repo_url)
+    name  = clean.rstrip("/").split("/")[-1].replace(".git", "")
     return re.sub(r"[^a-zA-Z0-9_-]", "_", name)
 
 
-def clone_or_pull(repo_url: str, branch: str = "main") -> str:
-    """
-    Clone repo if not present, otherwise pull latest.
-    Returns local path to repo.
-    """
-    os.makedirs(LOCAL_REPOS_DIR, exist_ok=True)
+def _inject_token(repo_url: str, token: str) -> str:
+    if "bitbucket.org" in repo_url:
+        return repo_url.replace("https://", f"https://x-token-auth:{token}@")
+    elif "github.com" in repo_url:
+        username = repo_url.split("github.com/")[1].split("/")[0]
+        return repo_url.replace("https://", f"https://{username}:{token}@")
+    return repo_url
+
+
+def clone_or_pull(repo_url: str, branch: str = "main", token: str = None) -> str:
     local_path = os.path.join(LOCAL_REPOS_DIR, _repo_name(repo_url))
+    os.makedirs(LOCAL_REPOS_DIR, exist_ok=True)
+    clone_url = _inject_token(repo_url, token) if token else repo_url
 
     if not os.path.exists(local_path):
-        print(f"[ingestor] Cloning {repo_url} → {local_path}")
+        print(f"[ingestor] Cloning → {local_path}")
         subprocess.run(
-            ["git", "clone", "--branch", branch, repo_url, local_path],
+            ["git", "clone", "--branch", branch, clone_url, local_path],
             check=True
         )
     else:
         print(f"[ingestor] Pulling latest in {local_path}")
+        if token:
+            subprocess.run(
+                ["git", "-C", local_path, "remote", "set-url", "origin", clone_url],
+                check=True
+            )
         subprocess.run(["git", "-C", local_path, "pull"], check=True)
-
+        if token:
+            subprocess.run(
+                ["git", "-C", local_path, "remote", "set-url", "origin", repo_url],
+                check=True
+            )
     return local_path
 
 
@@ -69,40 +82,50 @@ def get_current_commit(local_path: str) -> str:
     return result.stdout.strip()
 
 
+def get_changed_files(local_path: str, before_sha: str, after_sha: str) -> list:
+    try:
+        result = subprocess.run(
+            ["git", "-C", local_path, "diff", "--name-only", before_sha, after_sha],
+            capture_output=True, text=True, check=True
+        )
+        files = result.stdout.strip().splitlines()
+        print(f"[ingestor] Incremental: {len(files)} files changed between commits")
+        return files
+    except subprocess.CalledProcessError:
+        print("[ingestor] Could not diff commits, falling back to full ingest")
+        return None
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# Main ingest entry point
+# Main ingest
 # ─────────────────────────────────────────────────────────────────────────────
 
 def ingest(
     repo_url: str,
     branch: str = "main",
-    changed_files: list[str] = None,   # None = full ingest, list = incremental
+    changed_files: list = None,
+    before_sha: str = None,
+    after_sha: str = None,
+    token: str = None,
     collection_name: str = None,
 ):
-    """
-    Full pipeline: git → chunk → embed → qdrant upsert.
-
-    Args:
-        repo_url:        Git remote URL
-        branch:          Branch to clone/pull
-        changed_files:   If None, index entire repo.
-                         If list, only re-index those files
-                         (old chunks for those files are deleted first).
-        collection_name: Qdrant collection name. Defaults to repo name.
-    """
     collection = collection_name or _repo_name(repo_url)
 
-    # ── 1. Git clone / pull ──────────────────────────────────────────────────
-    local_path = clone_or_pull(repo_url, branch)
+    # 1. Git clone / pull
+    local_path = clone_or_pull(repo_url, branch, token=token)
     commit_sha = get_current_commit(local_path)
     print(f"[ingestor] Commit: {commit_sha[:8]}")
 
-    # ── 2. Delete old chunks for changed files ───────────────────────────────
+    # 2. Resolve changed files
+    if changed_files is None and before_sha and after_sha:
+        changed_files = get_changed_files(local_path, before_sha, after_sha)
+
+    # 3. Delete stale chunks
     if changed_files:
-        print(f"[ingestor] Deleting old chunks for {len(changed_files)} changed files...")
+        print(f"[ingestor] Deleting old chunks for {len(changed_files)} files...")
         delete_chunks_for_files(collection, changed_files)
 
-    # ── 3. Chunk ─────────────────────────────────────────────────────────────
+    # 4. Chunk
     print(f"[ingestor] Chunking {'changed files' if changed_files else 'entire repo'}...")
     chunks = chunk_repo(local_path, changed_files=changed_files)
 
@@ -112,17 +135,24 @@ def ingest(
 
     print(f"[ingestor] {len(chunks)} chunks produced.")
 
-    # ── 4. Add metadata to each chunk ────────────────────────────────────────
+    # 5. Add metadata
     for chunk in chunks:
         chunk["repo_url"]   = repo_url
         chunk["branch"]     = branch
         chunk["commit_sha"] = commit_sha
 
-    # ── 5. Embed (auto-batched inside embedder.py) ───────────────────────────
-    print("[ingestor] Embedding chunks...")
+    # 6. Generate descriptions in parallel (qwen2.5:0.5b)
+    print("[ingestor] Generating descriptions...")
+    chunks = describe_chunks(chunks)
+
+    # 7. Fuse description + code into embed_text
+    chunks = enrich_embed_text(chunks)
+
+    # 8. Embed (patched — uses embed_text not raw text)
+    print("[ingestor] Embedding...")
     chunks_with_vectors = embed_chunks(chunks)
 
-    # ── 6. Upsert to Qdrant ──────────────────────────────────────────────────
+    # 9. Upsert to Qdrant (description saved in payload too)
     print("[ingestor] Upserting to Qdrant...")
     upsert_chunks(collection, chunks_with_vectors)
 
@@ -130,18 +160,24 @@ def ingest(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# CLI entry point (for testing)
+# CLI
 # ─────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Ingest a repo into Qdrant")
-    parser.add_argument("--repo",       required=True,  help="Git repo URL")
-    parser.add_argument("--branch",     default="main", help="Branch name")
-    parser.add_argument("--collection", default=None,   help="Qdrant collection name")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo",       required=True)
+    parser.add_argument("--branch",     default="main")
+    parser.add_argument("--token",      default=None)
+    parser.add_argument("--collection", default=None)
+    parser.add_argument("--no-llm",     action="store_true")
     args = parser.parse_args()
+
+    if args.no_llm:
+        os.environ["USE_LLM_DESCRIPTIONS"] = "false"
 
     ingest(
         repo_url=args.repo,
         branch=args.branch,
+        token=args.token,
         collection_name=args.collection,
     )
